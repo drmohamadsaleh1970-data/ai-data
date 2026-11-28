@@ -1,0 +1,80 @@
+name: Verified Git repository backup
+on:
+  schedule:
+    - cron: "0 23 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Mirror Git refs and LFS, then test restoration
+        env:
+          GH_READ: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url="https://github.com/$GITHUB_REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_READ" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git clone --quiet --mirror "$url" source.git
+          git -C source.git -c lfs.url="$url/info/lfs" lfs fetch --all origin
+          git -C source.git bundle create "$RUNNER_TEMP/repository.bundle" --all
+          git clone --quiet --mirror repository.bundle recovered.git
+          git -C recovered.git fsck --full --no-dangling
+          git -C source.git for-each-ref --format='%(refname) %(objectname)' > refs.txt
+          git -C recovered.git for-each-ref --format='%(refname) %(objectname)' > restored-refs.txt
+          cmp refs.txt restored-refs.txt
+          mkdir -p source.git/lfs/objects
+          python3 - <<'PY'
+          import hashlib, pathlib, subprocess
+          repo = pathlib.Path("source.git")
+          lines = subprocess.check_output(["git","-C",str(repo),"lfs","ls-files","--all","--long"],text=True).splitlines()
+          for oid in {line.split(maxsplit=1)[0] for line in lines}:
+              path = repo / "lfs/objects" / oid[:2] / oid[2:4] / oid
+              with path.open("rb") as f:
+                  if hashlib.file_digest(f,"sha256").hexdigest() != oid:
+                      raise SystemExit("LFS integrity check failed")
+          PY
+          tar -cf backup.tar repository.bundle refs.txt -C source.git lfs/objects
+      - name: Transfer immutable chunks and verify each in Supabase
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import hashlib, json, os, time, urllib.request, urllib.error
+          endpoint="https://nxzdtfryrblkuqozsftp.supabase.co/functions/v1/aiworld-git-backup"
+          def send(name, data):
+              checksum=hashlib.sha256(data).hexdigest()
+              for attempt in range(5):
+                  try:
+                      request_url=os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+                      sep="&" if "?" in request_url else "?"
+                      token_req=urllib.request.Request(request_url+sep+"audience=aiworld-git-backup",headers={"Authorization":"Bearer "+os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+                      with urllib.request.urlopen(token_req,timeout=30) as response:
+                          token=json.load(response)["value"]
+                      headers={"Authorization":"Bearer "+token,"Content-Type":"application/octet-stream","x-backup-name":name,"x-sha256":checksum}
+                      with urllib.request.urlopen(urllib.request.Request(endpoint,data=data,headers=headers),timeout=120) as response:
+                          receipt=json.load(response)
+                      if receipt != {"sha256":checksum,"bytes":len(data)}:
+                          raise ValueError("Invalid storage receipt")
+                      return {"name":name,**receipt}
+                  except (OSError,ValueError) as e:
+                      if attempt==4: raise
+                      time.sleep(2**attempt)
+          parts=[]
+          whole=hashlib.sha256()
+          with open("backup.tar","rb") as stream:
+              while piece:=stream.read(4*1024*1024):
+                  whole.update(piece)
+                  parts.append(send("part-%06d"%len(parts),piece))
+          manifest={"format":"tar-git-bundle-lfs-v1","repository":os.environ["GITHUB_REPOSITORY"],"commit":os.environ["GITHUB_SHA"],"sha256":whole.hexdigest(),"parts":parts}
+          send("manifest.json",json.dumps(manifest,separators=(",",":")).encode())
+          print("Verified",len(parts),"chunks for",manifest["repository"])
+          PY
