@@ -4,6 +4,8 @@ on:
     branches: [backup/verified-git-mirror]
     paths: [.github/workflows/verified-git-backup.yml]
   workflow_dispatch:
+  schedule:
+    - cron: '0 23 * * *'
 permissions:
   contents: read
   id-token: write
