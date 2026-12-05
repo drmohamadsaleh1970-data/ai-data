@@ -27,16 +27,16 @@ function comparable(buy, sell) {
   return true;
 }
 
-export function analyzeTransactions(input, asOf) {
+export function analyzeTransactions(input, asOf, { allowIdentityLink = true } = {}) {
   const rows = [...new Map(input.map((r) => [r.id, { ...r }])).values()]
-    .sort((a, b) => String(a.registration_date).localeCompare(String(b.registration_date)) || a.id - b.id);
+    .sort((a, b) => String(a.registration_date).localeCompare(String(b.registration_date)) || String(a.id).localeCompare(String(b.id), 'en', { numeric: true }));
   const groups = new Map();
-  const timeline = new Map(rows.map((r) => [r.id, { ...r, match_status: 'UNLINKED_PROPERTY', available_for_sale: 'UNCONFIRMED' }]));
+  const timeline = new Map(rows.map((r) => [r.id, { ...r, match_status: allowIdentityLink ? 'UNLINKED_PROPERTY' : 'REVIEW_REQUIRED', available_for_sale: 'UNCONFIRMED' }]));
   const cycles = [];
   const open = [];
   for (const r of rows) {
     const k = propertyKey(r);
-    if (k && dateTime(r.registration_date) != null && dateTime(r.registration_date) <= dateTime(asOf)) {
+    if (allowIdentityLink && k && dateTime(r.registration_date) != null && dateTime(r.registration_date) <= dateTime(asOf)) {
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(r);
     }
@@ -93,8 +93,7 @@ export function analyzeTransactions(input, asOf) {
   const purchaseBase = priced.reduce((n, c) => n + c.purchase_price_aed, 0);
   const annual = new Map();
   for (const r of rows) {
-    if (dateTime(r.registration_date) == null) continue;
-    const year = r.registration_date.slice(0, 4);
+    const year = dateTime(r.registration_date) == null ? 'UNDATED' : r.registration_date.slice(0, 4);
     if (!annual.has(year)) annual.set(year, { year, purchases: 0, sales: 0, purchase_value_aed: null, sale_value_aed: null });
     const a = annual.get(year), buyer = r.client_role === 'BUYER';
     a[buyer ? 'purchases' : 'sales']++;
@@ -111,6 +110,7 @@ export function analyzeTransactions(input, asOf) {
       holding_style: avgDays == null ? 'INSUFFICIENT_LINKED_DATA' : avgDays <= 180 ? 'SHORT' : avgDays <= 730 ? 'MEDIUM' : 'LONG',
       matched_transaction_count: cycles.length * 2,
       total_transaction_count: rows.length,
+      undated_transaction_count: rows.filter((r) => dateTime(r.registration_date) == null).length,
       unlinked_transaction_count: rows.filter((r) => !propertyKey(r)).length,
       purchases_without_later_sale: open.length,
     },

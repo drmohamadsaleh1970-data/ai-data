@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PgConnection } from './pg.js';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
@@ -308,6 +308,14 @@ CREATE TABLE IF NOT EXISTS trader_investor_note (
   broker_name TEXT NOT NULL DEFAULT '',
   comment TEXT NOT NULL DEFAULT '',
   updated_by INTEGER NOT NULL REFERENCES platform_user(id),
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trader_source_note (
+  investor_id TEXT PRIMARY KEY,
+  broker_name TEXT NOT NULL DEFAULT '',
+  comment TEXT NOT NULL DEFAULT '',
+  is_bank INTEGER NOT NULL DEFAULT 0 CHECK (is_bank IN (0,1)),
+  updated_by INTEGER REFERENCES platform_user(id),
   updated_at TEXT NOT NULL
 );
 

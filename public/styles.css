@@ -423,3 +423,4 @@ details.msel.over > summary { border-color: var(--bad); color: var(--bad); }
 .trader-comment { min-width: 220px; max-width: 360px; white-space: pre-wrap; }
 .modal.trader-report { width: min(1200px, 96vw); max-width: 1200px; }
 .trader-report .table-wrap { max-height: 440px; overflow: auto; }
+.trader-coverage { margin: 12px 0; border-inline-start: 3px solid #3ac5b3; }

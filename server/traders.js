@@ -4,6 +4,9 @@ import { parseFilter, buildWhere } from './cold.js';
 import { contactPointsFor } from './investor-details.js';
 import { analyzeTransactions } from './trader-analytics.js';
 import { HttpError, dubaiDay, iso, audit, maskName, maskEmail, maskPhone } from './util.js';
+import { filterOptions } from './cold.js';
+import { sourceTradersConfigured, isSourceInvestorId, searchSourceTraders, sourceTraderFacets,
+  updateSourceTraderNote, sourceInvestorReportBatch, sourceTraderExportBatches } from './source-traders.js';
 
 export const SQFT_PER_M2 = 10.76391041671;
 const MAX_PAGE = 50;
@@ -18,7 +21,7 @@ export function parseTraderFilter(input = {}) {
   const f = parseFilter({ ...input, client_role: both ? undefined : input.client_role });
   if (both) f.client_role = 'BOTH';
   if (f.min_transactions != null && (!Number.isInteger(f.min_transactions) || f.min_transactions > 1000000)) throw new HttpError(400, 'INVALID_FILTER', 'min_transactions');
-  f.min_transactions = Math.max(2, f.min_transactions ?? 2);
+  f.min_transactions = Math.max(1, f.min_transactions ?? 1);
   for (const key of ['age_min', 'age_max']) {
     if (input[key] == null || input[key] === '') continue;
     const value = Number(input[key]);
@@ -131,6 +134,7 @@ export function presentTraders(db, q, rows, ownerView) {
 const fingerprint = (f) => crypto.createHash('sha256').update(JSON.stringify(f)).digest('hex').slice(0, 20);
 
 export function searchTraders({ filter, cursor, limit = 25, ownerView = false }) {
+  if (sourceTradersConfigured()) return searchSourceTraders({ filter: parseTraderFilter(filter), cursor, limit, ownerView });
   const q = traderQuery(filter);
   const hash = fingerprint(q.filter);
   const db = getDb();
@@ -139,7 +143,7 @@ export function searchTraders({ filter, cursor, limit = 25, ownerView = false })
   if (cursor) {
     let c;
     try { c = JSON.parse(Buffer.from(String(cursor), 'base64url').toString()); } catch { throw new HttpError(400, 'INVALID_CURSOR'); }
-    if (c?.filter !== hash || !Number.isInteger(c.count) || c.count < 2 || !Number.isInteger(c.id) || c.id < 1) throw new HttpError(400, 'INVALID_CURSOR');
+    if (c?.filter !== hash || !Number.isInteger(c.count) || c.count < 1 || !Number.isInteger(c.id) || c.id < 1) throw new HttpError(400, 'INVALID_CURSOR');
     after = ' WHERE (totals.transaction_count < ? OR (totals.transaction_count = ? AND ic.id < ?))';
     params.push(c.count, c.count, c.id);
   }
@@ -151,6 +155,8 @@ export function searchTraders({ filter, cursor, limit = 25, ownerView = false })
   const last = rows.at(-1);
   return {
     filter: q.filter, as_of: dubaiDay(),
+    coverage: { kind: 'LOCAL_IMPORT', transaction_records: db.prepare('SELECT COUNT(*) AS n FROM investor_transaction').get().n,
+      investor_profiles: db.prepare('SELECT COUNT(*) AS n FROM investor_contact').get().n },
     counts: { total: summary.total, transactions: summary.transactions, total_value_aed: summary.total_value_aed,
       average_price_sqft_aed: summary.psf_area_sqft > 0 ? summary.psf_value_aed / summary.psf_area_sqft : null },
     results: presentTraders(db, q, rows, ownerView),
@@ -176,6 +182,7 @@ export const EXPORT_COLUMNS = [
 ];
 
 export function updateTraderNote({ investorId, brokerName, comment, isBank, user }) {
+  if (isSourceInvestorId(investorId)) return updateSourceTraderNote({ investorId, brokerName, comment, isBank, user });
   const id = Number(investorId);
   if (!Number.isSafeInteger(id) || id < 1 || typeof brokerName !== 'string' || typeof comment !== 'string'
     || brokerName.length > 200 || comment.length > 4000 || (isBank != null && typeof isBank !== 'boolean')) throw new HttpError(400, 'INVALID_NOTE');
@@ -191,6 +198,7 @@ export function updateTraderNote({ investorId, brokerName, comment, isBank, user
 }
 
 export function investorReport({ investorId, filter }) {
+  if (isSourceInvestorId(investorId)) return sourceInvestorReportBatch({ investorIds: [investorId], filter: parseTraderFilter(filter) }).then((rows) => rows[0]);
   const id = Number(investorId);
   if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'INVALID_INVESTOR');
   return investorReportBatch({ investorIds: [id], filter })[0];
@@ -199,6 +207,7 @@ export function investorReport({ investorId, filter }) {
 // Batch the database reads for per-investor ZIP exports. Building 100 dossiers must
 // not make hundreds of network round trips to the production database.
 export function investorReportBatch({ investorIds, filter }) {
+  if (investorIds?.some(isSourceInvestorId)) return sourceInvestorReportBatch({ investorIds, filter: parseTraderFilter(filter) });
   const ids = [...new Set(investorIds)];
   if (!ids.length || ids.length > 100 || ids.some((id) => !Number.isSafeInteger(id) || id < 1)) throw new HttpError(400, 'INVALID_INVESTOR');
   const db = getDb();
@@ -217,14 +226,22 @@ export function investorReportBatch({ investorIds, filter }) {
   return investors.map((investor) => ({ investor, selection_filter: q.filter, history_scope: 'FULL_RECORDED_HISTORY', ...analyzeTransactions(grouped.get(investor.id), dubaiDay()) }));
 }
 
-export function* traderExportBatches(filter, batchSize = 250) {
+export async function* traderExportBatches(filter, batchSize = 1000, { offset = 0, maxRows = null } = {}) {
+  if (sourceTradersConfigured()) { yield* sourceTraderExportBatches(parseTraderFilter(filter), batchSize, { offset, maxRows }); return; }
   const db = getDb(), q = traderQuery(filter);
-  let id = 0;
+  let id = 0, emitted = 0;
   while (true) {
-    const rows = db.prepare(`${q.cte} ${q.select} WHERE ic.id>? ORDER BY ic.id LIMIT ?`).all(...q.params, id, batchSize);
+    const rows = db.prepare(`${q.cte} ${q.select} WHERE ic.id>? ORDER BY ic.id LIMIT ? OFFSET ?`).all(...q.params, id,
+      Math.min(batchSize, maxRows == null ? batchSize : maxRows - emitted), id === 0 ? offset : 0);
     if (!rows.length) return;
     yield presentTraders(db, q, rows, true);
+    emitted += rows.length;
+    if (maxRows != null && emitted >= maxRows) return;
     id = rows.at(-1).id;
   }
+}
+
+export function traderFilterOptions() {
+  return sourceTradersConfigured() ? sourceTraderFacets() : filterOptions();
 }
 

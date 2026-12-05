@@ -14,10 +14,17 @@ export function phoneValues(value, defaultCountry = null) {
     if (!raw.startsWith('+') && !country) {
       // No default country guessing: accept only a possible complete international
       // number, already including its calling code. Short local numbers need review.
-      if (raw.startsWith('0') || raw.length < 11) return null;
+      if (raw.startsWith('0') || raw.length < 10) return null;
       raw = '+' + raw;
     }
-    const phone = parsePhoneNumberFromString(raw, country);
+    let phone = parsePhoneNumberFromString(raw, country);
+    // Source exports often omit '+' from an already-complete foreign number.
+    // Only try international parsing after local parsing fails; never prefix a
+    // guessed country to an incomplete local number.
+    if (!phone?.isValid() && country && !raw.startsWith('+') && !raw.startsWith('0') && raw.length >= 10) {
+      const international = parsePhoneNumberFromString('+' + raw);
+      if (international?.isPossible()) phone = international;
+    }
     return phone?.isPossible() && !/0{6,}/.test(phone.nationalNumber) ? phone.number : null;
   }).filter(Boolean))];
 }

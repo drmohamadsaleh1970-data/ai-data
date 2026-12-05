@@ -8,7 +8,7 @@ import { extractMunicipalityNumber } from '../server/property-numbers.js';
 import { phoneValues } from '../server/investor-details.js';
 
 let srv, db, owner, idA, idB;
-const FILTER = { area: ['Trader Bay (TEST)'] };
+const FILTER = { area: ['Trader Bay (TEST)'], min_transactions: 2 };
 before(async () => {
   srv = await startTestServer();
   db = (await import('../server/db.js')).getDb();
@@ -40,6 +40,26 @@ before(async () => {
   owner = client(srv.base); await owner.login('owner');
 });
 after(async () => { await srv.close(); });
+
+test('the default includes an investor with one recorded purchase', async () => {
+  const result = await owner.post('/api/owner/cold/traders/search', { filter: { area: FILTER.area } });
+  assert.equal(result.data.filter.min_transactions, 1);
+  assert.equal(result.data.counts.total, 3);
+  assert.ok(result.data.results.some((r) => r.name === 'Single buyer (TEST)' && r.transaction_count === 1));
+});
+
+test('undated activity remains visible and ambiguous identities cannot create holding cycles', () => {
+  const buy = { id: 'buy', client_role: 'BUYER', property_id: 'asset', country: 'UAE', city: 'Dubai', price_aed: 1000000, registration_date: null };
+  const sell = { ...buy, id: 'sell', client_role: 'SELLER', price_aed: 1200000 };
+  const undated = analyzeTransactions([buy, sell], '2026-12-05');
+  assert.equal(undated.metrics.undated_transaction_count, 2);
+  assert.equal(undated.metrics.completed_cycles, 0);
+  assert.deepEqual(undated.annual[0], { year: 'UNDATED', purchases: 1, sales: 1, purchase_value_aed: 1000000, sale_value_aed: 1200000 });
+  const uncertain = analyzeTransactions([{ ...buy, registration_date: '2020-01-01' }, { ...sell, registration_date: '2021-01-01' }], '2026-12-05', { allowIdentityLink: false });
+  assert.equal(uncertain.metrics.average_holding_days, null);
+  assert.equal(uncertain.metrics.average_exit_return_pct, null);
+  assert.ok(uncertain.timeline.every((r) => r.match_status === 'REVIEW_REQUIRED'));
+});
 
 test('Trader aggregates before pagination and excludes bank names and bank classifications', async () => {
   const { status, data } = await owner.post('/api/owner/cold/traders/search', { filter: FILTER, limit: 1 });

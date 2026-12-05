@@ -244,6 +244,7 @@ export function createApp(options = {}) {
   r.get('/cold/filters', requireOrgPermission('cold.search'), ok(() => cold.filterOptions()));
   r.post('/cold/search', requireOrgPermission('cold.search'), ok((req) => cold.search({ orgId: orgId(req), userId: req.user.id, filter: req.body.filter, cursor: req.body.cursor, limit: req.body.limit })));
   r.post('/cold/traders/search', requireOrgPermission('cold.search'), ok((req) => traders.searchTraders({ filter: req.body?.filter, cursor: req.body?.cursor, limit: req.body?.limit })));
+  r.get('/cold/traders/filters', requireOrgPermission('cold.search'), ok(() => traders.traderFilterOptions()));
   r.post('/cold/transfers/estimate', requireOrgPermission('cold.transfer'), ok((req) => cold.estimate({ orgId: orgId(req), userId: req.user.id, selection: req.body.selection })));
   r.post('/cold/transfers', requireOrgPermission('cold.transfer'), ok((req) => cold.transfer({
     membership: req.membership, selection: req.body.selection, idempotencyKey: req.get('idempotency-key'),
@@ -321,9 +322,10 @@ export function createApp(options = {}) {
     return cold.search({ orgId: null, filter: req.body.filter, cursor: req.body.cursor, limit: req.body.limit, ownerView: true });
   }));
   r.get('/owner/cold/filters', OWNER, ok(() => cold.filterOptions()));
-  r.post('/owner/cold/traders/search', OWNER, ok((req, res) => {
+  r.get('/owner/cold/traders/filters', OWNER, ok(() => traders.traderFilterOptions()));
+  r.post('/owner/cold/traders/search', OWNER, ok(async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
-    const result = traders.searchTraders({ filter: req.body?.filter, cursor: req.body?.cursor, limit: req.body?.limit, ownerView: true });
+    const result = await traders.searchTraders({ filter: req.body?.filter, cursor: req.body?.cursor, limit: req.body?.limit, ownerView: true });
     audit({ actor: req.user.id, action: 'OWNER_TRADER_SEARCH', meta: { filter: result.filter } });
     return result;
   }));
@@ -335,9 +337,9 @@ export function createApp(options = {}) {
   });
   r.patch('/owner/cold/traders/:id/note', OWNER, ok((req) => traders.updateTraderNote({ investorId: req.params.id,
     brokerName: req.body?.broker_name, comment: req.body?.comment, isBank: req.body?.is_bank, user: req.user })));
-  r.post('/owner/cold/traders/:id/report', OWNER, ok((req, res) => {
+  r.post('/owner/cold/traders/:id/report', OWNER, ok(async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
-    const report = traders.investorReport({ investorId: req.params.id, filter: req.body?.filter });
+    const report = await traders.investorReport({ investorId: req.params.id, filter: req.body?.filter });
     audit({ actor: req.user.id, action: 'OWNER_TRADER_PROFILE_VIEW', target: `investor:${report.investor.id}` });
     return report;
   }));

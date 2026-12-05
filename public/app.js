@@ -11,7 +11,7 @@ const state = {
   lang: safeGet('aih_lang') || (navigator.language || 'en').slice(0, 2),
   ih: { filter: {}, results: [], counts: null, cursor: null, selected: new Set(), options: null, transferEnabled: true },
   owner: { filter: {}, results: [], counts: null, cursor: null, selected: new Set() },
-  trader: { scope: null, filter: { min_transactions: 2 }, results: [], counts: null, cursor: null, options: null },
+  trader: { scope: null, filter: { min_transactions: 1 }, results: [], counts: null, cursor: null, options: null },
 };
 if (!LANGS[state.lang]) state.lang = 'en';
 let t = translator(state.lang);
@@ -673,7 +673,7 @@ function coldTabs(active) {
 
 function traderState() {
   const scope = `${state.me?.user?.id}:${isOwner() ? 'owner' : state.me?.active_org?.org_id}`;
-  if (state.trader.scope !== scope) state.trader = { scope, filter: { min_transactions: 2 }, results: [], counts: null, cursor: null, options: null };
+  if (state.trader.scope !== scope) state.trader = { scope, filter: { min_transactions: 1 }, results: [], counts: null, cursor: null, options: null };
   return state.trader;
 }
 
@@ -683,12 +683,13 @@ async function runTraderSearch(append = false) {
   st.filter = result.filter;
   st.results = append ? [...st.results, ...result.results] : result.results;
   st.counts = result.counts;
+  st.coverage = result.coverage;
   st.cursor = result.next_cursor;
 }
 
 async function viewTraders() {
   const st = traderState();
-  if (!st.options) st.options = await GET(`${isOwner() ? '/api/owner' : '/api'}/cold/filters`);
+  if (!st.options) st.options = await GET(`${isOwner() ? '/api/owner' : '/api'}/cold/traders/filters`);
   if (!st.counts) await runTraderSearch();
   const phones = (r) => r.phones.map((p) => isOwner() ? `<a href="tel:${esc(p)}" dir="ltr">${esc(p)}</a>` : `<span dir="ltr">${esc(p)}</span>`).join('') || '—';
   const emails = (r) => r.emails.map((e) => `<span dir="ltr">${esc(e)}</span>`).join('') || '—';
@@ -706,11 +707,15 @@ async function viewTraders() {
         <div class="card"><div class="stat"><span class="l">${t('trader_psf')}</span><span class="v trader-total">${fmtAED(count.average_price_sqft_aed)}</span></div></div>
       </div>
       ${filterChips('trader', st.filter)}
+      <div class="card trader-coverage" data-testid="trader-coverage"><b>${t(st.coverage?.kind === 'FULL_SOURCE_INDEX' ? 'trader_source_full' : 'trader_source_local')}</b>
+        <p class="small" style="margin:6px 0 0">${st.coverage?.source_records != null ? `${t('trader_source_rows')}: ${fmtNum(st.coverage.source_records)} · ` : ''}${t('trader_source_investors')}: ${fmtNum(st.coverage?.investor_profiles)} · ${t('trader_source_deals')}: ${fmtNum(st.coverage?.transaction_records)}${st.coverage?.indexed_at ? ` · ${t('trader_source_updated')}: ${fmtDate(st.coverage.indexed_at)}` : ''}</p>
+        <p class="small muted" style="margin:6px 0 0">${t('trader_source_matching')}: ${fmtNum(count.total)} · ${t('trader_source_showing')}: ${fmtNum(st.results.length)} ${t('trader_of')} ${fmtNum(count.total)}</p>
+      </div>
       <p class="small muted">${t('trader_scope')}</p>
       <div class="table-wrap trader-table-wrap" role="region" aria-label="Trader" tabindex="0"><table class="trader-table">
         <thead><tr><th>${t('investor')}</th><th class="num">${t('trader_deals')}</th><th class="num">${t('trader_buys')}</th><th class="num">${t('trader_sells')}</th><th class="num">${t('trader_total')}</th><th class="num">${t('trader_psf')}</th><th>${t('f_nat')}</th><th>${t('trader_phones')}</th><th>${t('email')}</th><th>${t('trader_age')}</th><th>${t('trader_areas')}</th><th>${t('f_dev')}</th><th>${t('trader_broker')}</th><th>${t('trader_comment')}</th><th>${t('property_number')}</th><th>${t('municipality_number')}</th>${isOwner() ? '<th></th>' : ''}</tr></thead>
         <tbody>${st.results.map((r) => `<tr data-trader-id="${r.id}">
-          <td><b>${esc(r.name || '—')}</b><div class="small muted">#${r.id} · ${fmtDate(r.last_registration_date)}</div></td>
+          <td><b>${esc(r.name || '—')}</b><div class="small muted">#${esc(String(r.id).startsWith('src_') ? String(r.id).slice(-8) : r.id)} · ${fmtDate(r.last_registration_date)}</div></td>
           <td class="num"><b>${fmtNum(r.transaction_count)}</b></td><td class="num">${fmtNum(r.purchase_count)}</td><td class="num">${fmtNum(r.sale_count)}</td>
           <td class="num">${fmtAED(r.total_value_aed)}<div class="small muted">${r.priced_transactions < r.transaction_count ? `${fmtNum(r.priced_transactions)}/${fmtNum(r.transaction_count)} ${t('trader_priced')}` : ''}</div></td>
           <td class="num">${fmtAED(r.average_price_sqft_aed)}</td><td>${esc(r.nationality || '—')}</td>
@@ -744,15 +749,32 @@ async function downloadTraders(options = {}) {
 }
 
 function openTraderExport() {
-  openModal(`<h2>${t('trader_export')}</h2><p class="muted">${fmtNum(traderState().counts.total)} Trader · ${t('trader_export_meta')}</p>
+  const modal = openModal(`<h2>${t('trader_export')}</h2><p class="muted">${fmtNum(traderState().counts.total)} Trader · ${t('trader_export_meta')}</p>
     <form class="grid" data-form="trader-export-files">
     <label class="field">${t('trader_export_mode')}<select name="mode"><option value="ALL">${t('trader_one_table')}</option><option value="SPLIT">${t('trader_split')}</option><option value="INDIVIDUAL">${t('trader_individual')}</option></select></label>
     <label class="field">${t('trader_max_names')}<input type="number" name="max_names" min="1" max="10000" step="1" value="500" required></label>
+    <div data-export-range hidden><p class="small" data-batch-description></p>
+    <label class="field">${t('trader_export_part')}<input type="number" name="part" min="1" step="1" value="1"></label><p class="small muted" data-part-count></p></div>
     <p class="small muted">${t('trader_zip_note')}</p><div class="row"><button class="btn gold">${t('trader_download')}</button><button type="button" class="btn ghost" data-act="close">${t('cancel')}</button></div></form>`);
+  const form = modal.querySelector('form');
+  const update = () => {
+    const individual = form.mode.value === 'INDIVIDUAL';
+    form.max_names.max = individual ? '500' : '10000';
+    if (individual && Number(form.max_names.value) > 500) form.max_names.value = '500';
+    form.querySelector('[data-export-range]').hidden = form.mode.value === 'ALL';
+    form.querySelector('[data-batch-description]').textContent = t(individual ? 'trader_individual_batches' : 'trader_split_batches');
+    const maxNames = Math.max(1, Number(form.max_names.value) || 500);
+    const size = individual ? maxNames : maxNames * Math.min(100, Math.max(1, Math.floor(50000 / maxNames)));
+    const parts = Math.ceil(traderState().counts.total / size);
+    form.part.max = String(parts);
+    if (Number(form.part.value) > parts) form.part.value = String(parts);
+    form.querySelector('[data-part-count]').textContent = `${t('trader_export_parts')}: ${fmtNum(parts)}`;
+  };
+  form.addEventListener('input', update); update();
 }
 
 function openTraderNote(id) {
-  const r = traderState().results.find((x) => x.id === Number(id));
+  const r = traderState().results.find((x) => String(x.id) === String(id));
   if (!r) return;
   openModal(`<h2>${t('trader_edit')}</h2><p>${esc(r.name)}</p><form class="grid" data-form="trader-note" data-id="${r.id}">
     <label class="field">${t('trader_broker')}<input type="text" name="broker_name" maxlength="200" value="${esc(r.broker_name || '')}"></label>
@@ -768,6 +790,7 @@ function traderStatus(status) {
 }
 
 function traderActivityChart(annual) {
+  annual = annual.map((a) => ({ ...a, year: a.year === 'UNDATED' ? t('trader_undated') : a.year }));
   if (!annual.length) return '';
   const width = Math.max(600, annual.length * 48), height = 180;
   const max = Math.max(1, ...annual.flatMap((a) => [a.purchases, a.sales]));
@@ -788,7 +811,7 @@ async function openTraderReport(id) {
     <div class="grid g3"><div class="card"><div class="stat"><span class="l">${t('trader_patience')}</span><span class="v">${m.average_holding_days == null ? '—' : fmtNum(Math.round(m.average_holding_days))}</span></div></div>
     <div class="card"><div class="stat"><span class="l">${t('trader_exit')}</span><span class="v">${pct(m.average_exit_return_pct)}</span></div></div>
     <div class="card"><div class="stat"><span class="l">${t('trader_cycles')}</span><span class="v">${fmtNum(m.completed_cycles)}</span></div></div></div>
-    <p class="small muted">${t('trader_metric_note')} · ${fmtNum(m.matched_transaction_count)} / ${fmtNum(m.total_transaction_count)}</p>
+    <p class="small muted">${t('trader_metric_note')} · ${fmtNum(m.matched_transaction_count)} / ${fmtNum(m.total_transaction_count)}${m.undated_transaction_count ? ` · ${t('trader_undated')}: ${fmtNum(m.undated_transaction_count)}` : ''}</p>
     ${traderActivityChart(report.annual)}<h3>${t('trader_cycles')}</h3>
     <div class="table-wrap"><table><thead><tr><th>${t('f_area')}</th><th>${t('f_project')}</th><th>${t('trader_purchase_date')}</th><th>${t('trader_sale_date')}</th><th>${t('trader_buys')}</th><th>${t('trader_sells')}</th><th>${t('trader_days')}</th><th>${t('trader_gain')}</th><th>%</th></tr></thead><tbody>
     ${report.cycles.map((c) => `<tr><td>${esc(c.area)}</td><td>${esc(c.project)}</td><td>${fmtDate(c.purchase_date)}</td><td>${fmtDate(c.sale_date)}</td><td>${fmtAED(c.purchase_price_aed)}</td><td>${fmtAED(c.sale_price_aed)}</td><td>${fmtNum(c.holding_days)}</td><td>${fmtAED(c.gross_price_gain_aed)}</td><td>${pct(c.exit_return_pct)}</td></tr>`).join('') || `<tr><td colspan="9" class="empty">${t('trader_insufficient')}</td></tr>`}</tbody></table></div>
@@ -1778,7 +1801,7 @@ function mselSummary(picked, allText, max) {
 // subscriber Investor History page. Every key maps to a filter the server already accepts
 // (server/cold.js parseFilter).
 const FILTER_MAX_VALUES = 100;
-const MIN_TX_STEPS = [2, 3, 5, 10];
+const MIN_TX_STEPS = [1, 2, 3, 5, 10];
 const RANGE_PAIRS = [['price_min', 'price_max'], ['size_min', 'size_max'], ['year_from', 'year_to']];
 
 function coldFilterPanel(form, f, o, { top = '', bottom = '', trader = false } = {}) {
@@ -1849,7 +1872,7 @@ function readColdFilter(form) {
 }
 
 async function applyColdFilter(scope, filter) {
-  if (scope === 'trader') { const st = traderState(); st.filter = { ...filter, min_transactions: Math.max(2, filter.min_transactions || 2) }; await runTraderSearch(); render(); return; }
+  if (scope === 'trader') { const st = traderState(); st.filter = { ...filter, min_transactions: Math.max(1, filter.min_transactions || 1) }; await runTraderSearch(); render(); return; }
   if (scope === 'owner') { state.owner.filter = filter; state.owner.counts = null; render(); return; }
   state.ih.filter = filter; state.ih.selected.clear(); await runSearch(false); render();
 }
@@ -2101,7 +2124,7 @@ const actions = {
   'trader-export': openTraderExport,
   'trader-note': (el) => openTraderNote(el.dataset.id),
   'trader-report': (el) => openTraderReport(el.dataset.id),
-  'trader-profile-export': (el) => downloadTraders({ mode: 'ONE', investor_id: Number(el.dataset.id) }),
+  'trader-profile-export': (el) => downloadTraders({ mode: 'ONE', investor_id: el.dataset.id }),
   'ih-save': async () => { const name = prompt(t('save_search')); if (!name) return; await POST('/api/cold/presets', { name, filter: readColdFilter(document.querySelector('[data-form=ih-search]')) }); toast('Saved ✓'); render(); },
   'ih-transfer-sel': () => openTransfer({ mode: 'ids', ids: [...state.ih.selected] }),
   'ih-transfer-filter': () => openTransfer({ mode: 'filter', filter: state.ih.filter }),
@@ -2311,7 +2334,7 @@ const forms = {
   'ih-search': (f) => applyColdFilter('ih', readColdFilter(f)),
   'owner-search': (f) => applyColdFilter('owner', readColdFilter(f)),
   'trader-search': (f) => applyColdFilter('trader', readColdFilter(f)),
-  'trader-export-files': async (f) => { const options = { mode: f.mode.value, max_names: Number(f.max_names.value) }; closeModal(); toast(t('trader_export_wait')); await downloadTraders(options); },
+  'trader-export-files': async (f) => { const options = { mode: f.mode.value, max_names: Number(f.max_names.value), part: Number(f.part.value) }; closeModal(); toast(t('trader_export_wait')); await downloadTraders(options); },
   'trader-note': async (f) => {
     await api('PATCH', `/api/owner/cold/traders/${f.dataset.id}/note`, { broker_name: f.broker_name.value, comment: f.comment.value, is_bank: f.is_bank.checked });
     closeModal(); await runTraderSearch(); render();

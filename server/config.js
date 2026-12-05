@@ -39,6 +39,10 @@ export const config = {
     get token() { return env.AIHOME_SOURCE_TOKEN || ''; },
     get syncMinutes() { return Number(env.AIHOME_SYNC_MINUTES || 0); },
   },
+  traderSource: {
+    get url() { return env.TRADER_SOURCE_URL || ''; },
+    get token() { return env.TRADER_SOURCE_TOKEN || ''; },
+  },
 };
 
 export const paypalConfigured = () => !!(config.paypal.clientId && config.paypal.clientSecret && config.paypal.webhookId);
