@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PgConnection } from './pg.js';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
@@ -293,6 +293,23 @@ CREATE INDEX IF NOT EXISTS ix_txn_price ON investor_transaction(price_aed);
 CREATE INDEX IF NOT EXISTS ix_investor_phone ON investor_contact(phone);
 CREATE INDEX IF NOT EXISTS ix_investor_email ON investor_contact(lower(email));
 CREATE INDEX IF NOT EXISTS ix_investor_name ON investor_contact(lower(full_name));
+
+-- Keep every known contact value. Joining these rows must never multiply transactions.
+CREATE TABLE IF NOT EXISTS investor_contact_point (
+  investor_id INTEGER NOT NULL REFERENCES investor_contact(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('PHONE','EMAIL')),
+  value TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (investor_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS ix_investor_contact_point_lookup ON investor_contact_point(kind, value);
+CREATE TABLE IF NOT EXISTS trader_investor_note (
+  investor_id INTEGER PRIMARY KEY REFERENCES investor_contact(id) ON DELETE CASCADE,
+  broker_name TEXT NOT NULL DEFAULT '',
+  comment TEXT NOT NULL DEFAULT '',
+  updated_by INTEGER NOT NULL REFERENCES platform_user(id),
+  updated_at TEXT NOT NULL
+);
 
 -- Imports from the ai-home.world investor-history source (file upload or API pull).
 CREATE TABLE IF NOT EXISTS source_import_job (
@@ -598,6 +615,19 @@ export function pgSchema(sql = SCHEMA) {
 // Columns added after the first release. New installs and existing databases both get
 // them on start (CREATE TABLE IF NOT EXISTS never alters an existing table).
 const ADDED_COLUMNS = [
+  ['investor_contact', 'source_investor_id', 'TEXT'],
+  ['investor_contact', 'date_of_birth', 'TEXT'],
+  ['investor_contact', 'reported_age', 'INTEGER'],
+  ['investor_contact', 'age_recorded_on', 'TEXT'],
+  ['investor_contact', 'entity_type', 'TEXT'],
+  ['investor_contact', 'is_bank', 'INTEGER NOT NULL DEFAULT 0'],
+  ['investor_transaction', 'property_id', 'TEXT'],
+  ['investor_transaction', 'building_id', 'TEXT'],
+  ['investor_transaction', 'building_name', 'TEXT'],
+  ['investor_transaction', 'unit_number', 'TEXT'],
+  ['investor_transaction', 'property_number', 'TEXT'],
+  ['investor_transaction', 'municipality_number', 'TEXT'],
+  ['investor_transaction', 'ownership_share', 'REAL'],
   ['platform_user', 'phone', 'TEXT'],                 // E.164, entered before Google sign-in
   ['platform_user', 'profile_completed_at', 'TEXT'],  // set once name + phone are confirmed
   ['membership', 'daily_cap', 'INTEGER'],             // per-user Cold cap inside the shared pool; NULL = no cap
@@ -633,6 +663,7 @@ function addColumns(conn, pg) {
     const has = conn.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
     if (!has) conn.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
+  conn.exec('CREATE INDEX IF NOT EXISTS ix_investor_source_identity ON investor_contact(provenance_id, source_investor_id)');
 }
 
 const ID_TABLES = new Set([...SCHEMA.matchAll(/CREATE TABLE IF NOT EXISTS (\w+) \(\s*id INTEGER PRIMARY KEY/g)].map((m) => m[1]));

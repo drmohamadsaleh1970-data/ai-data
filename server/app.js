@@ -10,6 +10,8 @@ import {
 } from './auth.js';
 import { entitlementSummary } from './entitlements.js';
 import * as cold from './cold.js';
+import * as traders from './traders.js';
+import * as traderExports from './trader-exports.js';
 import * as billing from './billing.js';
 import * as crm from './crm.js';
 import * as hot from './hot.js';
@@ -241,6 +243,7 @@ export function createApp(options = {}) {
   // --- Cold data -------------------------------------------------------------------------
   r.get('/cold/filters', requireOrgPermission('cold.search'), ok(() => cold.filterOptions()));
   r.post('/cold/search', requireOrgPermission('cold.search'), ok((req) => cold.search({ orgId: orgId(req), userId: req.user.id, filter: req.body.filter, cursor: req.body.cursor, limit: req.body.limit })));
+  r.post('/cold/traders/search', requireOrgPermission('cold.search'), ok((req) => traders.searchTraders({ filter: req.body?.filter, cursor: req.body?.cursor, limit: req.body?.limit })));
   r.post('/cold/transfers/estimate', requireOrgPermission('cold.transfer'), ok((req) => cold.estimate({ orgId: orgId(req), userId: req.user.id, selection: req.body.selection })));
   r.post('/cold/transfers', requireOrgPermission('cold.transfer'), ok((req) => cold.transfer({
     membership: req.membership, selection: req.body.selection, idempotencyKey: req.get('idempotency-key'),
@@ -318,6 +321,26 @@ export function createApp(options = {}) {
     return cold.search({ orgId: null, filter: req.body.filter, cursor: req.body.cursor, limit: req.body.limit, ownerView: true });
   }));
   r.get('/owner/cold/filters', OWNER, ok(() => cold.filterOptions()));
+  r.post('/owner/cold/traders/search', OWNER, ok((req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const result = traders.searchTraders({ filter: req.body?.filter, cursor: req.body?.cursor, limit: req.body?.limit, ownerView: true });
+    audit({ actor: req.user.id, action: 'OWNER_TRADER_SEARCH', meta: { filter: result.filter } });
+    return result;
+  }));
+  r.post('/owner/cold/traders/export', OWNER, requireRecentMfa, async (req, res, next) => {
+    try {
+      const options = traderExports.parseExportOptions(req.body);
+      await traderExports.exportTraderFiles({ options, user: req.user, response: res });
+    } catch (err) { if (res.headersSent) res.destroy(err); else next(err); }
+  });
+  r.patch('/owner/cold/traders/:id/note', OWNER, ok((req) => traders.updateTraderNote({ investorId: req.params.id,
+    brokerName: req.body?.broker_name, comment: req.body?.comment, isBank: req.body?.is_bank, user: req.user })));
+  r.post('/owner/cold/traders/:id/report', OWNER, ok((req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const report = traders.investorReport({ investorId: req.params.id, filter: req.body?.filter });
+    audit({ actor: req.user.id, action: 'OWNER_TRADER_PROFILE_VIEW', target: `investor:${report.investor.id}` });
+    return report;
+  }));
   r.get('/owner/export-fields', OWNER, ok(() => Object.keys(owner.EXPORT_FIELDS)));
   r.post('/owner/cold-exports', OWNER, requireRecentMfa, ok((req) => owner.createOwnerExport({ user: req.user, filter: req.body.filter, fields: req.body.fields })));
   r.get('/owner/cold-exports/:jobId', OWNER, requireRecentMfa, (req, res) => {

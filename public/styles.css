@@ -408,3 +408,18 @@ details.msel.over > summary { border-color: var(--bad); color: var(--bad); }
 .chip { display: inline-flex; align-items: center; gap: 4px; }
 .chip-x { border: 0; background: none; color: inherit; font: inherit; font-size: 15px; line-height: 1; padding: 0 2px; cursor: pointer; opacity: .7; }
 .chip-x:hover, .chip-x:focus-visible { opacity: 1; }
+
+/* Trader uses the existing Cold Data palette on desktop and mobile. */
+.trader-tabs { margin-bottom: 16px; gap: 8px; }
+.trader-table { min-width: 2400px; }
+.trader-table th { white-space: normal; }
+.trader-table td { vertical-align: top; }
+.trader-table td:first-child { min-width: 190px; }
+.trader-table td:nth-last-child(-n+2) { min-width: 200px; }
+.trader-contacts { display: grid; gap: 6px; text-align: start; }
+.trader-contacts a, .trader-contacts span { white-space: nowrap; }
+.trader-total { font-size: clamp(16px, 1.6vw, 24px) !important; }
+.trader-table-wrap:focus-visible { outline: 2px solid var(--cold); outline-offset: 3px; }
+.trader-comment { min-width: 220px; max-width: 360px; white-space: pre-wrap; }
+.modal.trader-report { width: min(1200px, 96vw); max-width: 1200px; }
+.trader-report .table-wrap { max-height: 440px; overflow: auto; }

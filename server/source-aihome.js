@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 import { getDb, tx } from './db.js';
 import { config } from './config.js';
 import { HttpError, iso, audit } from './util.js';
-import { normalizePhone } from './crm.js';
+import { phoneValues, emailValues, saveContactPoints } from './investor-details.js';
+import { extractMunicipalityNumber, isLand } from './property-numbers.js';
 
 // ai-home.world is this portal's investor-data SOURCE only. Records arrive either as an
 // export file (XLSX/CSV from the investor-history page) or from a JSON API, and land in
@@ -19,17 +20,31 @@ const FIELD_ALIASES = {
   city: ['city', 'emirate'],
   area: ['areanameen', 'area', 'areaname', 'community'],
   property_type: ['propertytypeen', 'propertytype', 'type'],
-  client_role: ['clientrole', 'role', 'procedurerole', 'buyerseller'],
-  full_name: ['clientname', 'name', 'fullname', 'client'],
+  client_role: ['clientrole', 'role', 'procedurerole', 'buyerseller', 'partyrole'],
+  full_name: ['clientname', 'name', 'fullname', 'client', 'partyname'],
   nationality: ['nationality'],
+  source_investor_id: ['investorid', 'clientid', 'personid', 'customerid'],
+  date_of_birth: ['dateofbirth', 'birthdate', 'dob'],
+  reported_age: ['age', 'investorage', 'clientage'],
+  age_recorded_on: ['ageasof', 'agerecordedon', 'agedate'],
+  entity_type: ['entitytype', 'investortype', 'clienttype', 'organizationtype'],
+  is_bank: ['isbank', 'bankflag'],
+  property_id: ['propertyid', 'propertyuid', 'unitid', 'propertyregistrationid'],
+  building_id: ['buildingid', 'buildingnumber', 'buildingno'],
+  building_name: ['building', 'buildingname'],
+  property_number: ['propertynumber', 'propertyno', 'plotnumber', 'plotpreregno'],
+  municipality_number: ['municipalitynumber', 'municipalityfullno', 'dmno'],
+  unit_number: ['unitnumber', 'unitno', 'unit'],
+  ownership_share: ['ownershipshare', 'ownershippercentage', 'sharepercentage'],
   master_developer: ['masterdeveloper', 'developer'],
-  project: ['projectname', 'project', 'building'],
+  project: ['projectname', 'project'],
   size_m2: ['sizem2', 'size', 'areasqm', 'sizesqm'],
   price_aed: ['priceprocedurevalue', 'procedurevalue', 'price', 'amount', 'value'],
-  registration_date: ['registrationdate', 'date', 'transactiondate'],
+  registration_date: ['registrationdate', 'date', 'transactiondate', 'regdate'],
   email: ['email', 'emailaddress'],
-  phone: ['phone', 'mobile', 'phone1', 'primaryphone', 'mobilenumber'],
+  phone: ['phone', 'mobile', 'phone1', 'primaryphone', 'mobilenumber', 'phones', 'phonenumbers'],
   phone2: ['phone2', 'secondaryphone', 'whatsapp', 'whatsappnumber', 'landline'],
+  phone_country: ['phonecountry', 'phonecountryiso'],
 };
 const IGNORED = new Set(['pricesqft', 'pricepersqft', 'pricesqm']); // derived values, not stored
 const key = (h) => String(h ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -41,7 +56,10 @@ export function mapHeaders(headers) {
     const k = key(h);
     if (!k || IGNORED.has(k)) continue;
     const field = Object.keys(FIELD_ALIASES).find((f) => FIELD_ALIASES[f].includes(k) && !Object.values(mapping).includes(f));
-    if (field) mapping[h] = field; else unmapped.push(h);
+    if (field) mapping[h] = field;
+    else if (/^(?:phone|mobile|telephone|landline|whatsapp)(?:number)?\d*$/.test(k)) mapping[h] = `phone_extra_${Object.keys(mapping).length}`;
+    else if (/^email(?:address)?\d*$/.test(k)) mapping[h] = `email_extra_${Object.keys(mapping).length}`;
+    else unmapped.push(h);
   }
   const fields = new Set(Object.values(mapping));
   const missingRequired = ['full_name', 'client_role', 'registration_date'].filter((f) => !fields.has(f));
@@ -61,7 +79,7 @@ function parseNumber(v) {
 export function parseDate(v) {
   if (v == null || v === '') return null;
   if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString().slice(0, 10);
-  if (typeof v === 'number' && v > 20000 && v < 80000) return new Date(Date.UTC(1899, 11, 30) + v * 86_400_000).toISOString().slice(0, 10);
+  if (typeof v === 'number' && v > 0 && v < 80000) return new Date(Date.UTC(1899, 11, 30) + v * 86_400_000).toISOString().slice(0, 10);
   const s = String(v).trim();
   let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (m) return valid(+m[1], +m[2], +m[3]);
@@ -80,17 +98,18 @@ const clean = (v) => {
   return s && !/^(n\/?a|null|-|—)$/i.test(s) ? s.slice(0, 200) : null;
 };
 
-const cleanPhone = (v) => {
-  const p = normalizePhone(clean(v));
-  if (!p) return null;
-  const digits = String(p).replace(/\D/g, '');
-  return /0{6,}/.test(digits) ? null : p;
-};
-
 export function normalizeRow(raw, mapping) {
   const r = {};
   for (const [h, f] of Object.entries(mapping)) r[f] = raw[h];
   const errors = [];
+  const phoneCountry = clean(r.phone_country) || (/^(uae|united arab emirates|ae)$/i.test(String(r.country || '').trim()) ? 'AE' : null);
+  const phones = phoneValues(Object.entries(r).filter(([f]) => f === 'phone' || f === 'phone2' || f.startsWith('phone_extra_')).map(([, v]) => v), phoneCountry);
+  const emails = emailValues(Object.entries(r).filter(([f]) => f === 'email' || f.startsWith('email_extra_')).map(([, v]) => v));
+  const dob = parseDate(r.date_of_birth);
+  const age = parseNumber(r.reported_age);
+  const ageDate = parseDate(r.age_recorded_on);
+  const share = parseNumber(r.ownership_share);
+  const shareIsPercent = String(r.ownership_share).includes('%') || Object.entries(mapping).some(([h, f]) => f === 'ownership_share' && /percentage/.test(key(h)));
   const out = {
     full_name: clean(r.full_name),
     client_role: ROLE[String(clean(r.client_role) || '').toLowerCase()] || null,
@@ -102,11 +121,23 @@ export function normalizeRow(raw, mapping) {
     master_developer: clean(r.master_developer),
     project: clean(r.project),
     nationality: clean(r.nationality),
+    source_investor_id: clean(r.source_investor_id),
+    date_of_birth: dob && dob <= iso().slice(0, 10) && dob >= '1900-01-01' ? dob : null,
+    reported_age: Number.isInteger(age) && age >= 0 && age <= 120 ? age : null,
+    age_recorded_on: ageDate && ageDate <= iso().slice(0, 10) ? ageDate : null,
+    entity_type: clean(r.entity_type),
+    is_bank: /^(1|true|yes|bank|بنك|مصرف)$/i.test(String(r.is_bank ?? '').trim()) ? 1 : 0,
+    property_id: clean(r.property_id), building_id: clean(r.building_id), building_name: clean(r.building_name), unit_number: clean(r.unit_number),
+    property_number: clean(r.property_number), municipality_number: clean(r.municipality_number),
+    ownership_share: share > 0 && share <= 100 ? (share > 1 || shareIsPercent ? share / 100 : share) : null,
     size_m2: parseNumber(r.size_m2),
     price_aed: parseNumber(r.price_aed) == null ? null : Math.round(parseNumber(r.price_aed)),
-    email: (() => { const e = clean(r.email)?.toLowerCase(); return e && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : null; })(),
-    phone: cleanPhone(r.phone) || cleanPhone(r.phone2),
+    email: emails[0] || null, emails,
+    phone: phones[0] || null, phones,
   };
+  const municipality = extractMunicipalityNumber(raw, out.property_type);
+  if (municipality) { out.property_number = municipality; out.municipality_number = municipality; }
+  if (!out.property_id && municipality && isLand(out.property_type)) out.property_id = municipality;
   if (!out.full_name) errors.push('client name missing');
   if (!out.client_role) errors.push(`client role not buyer/seller (${clean(r.client_role) ?? 'empty'})`);
   if (!out.registration_date) errors.push(`registration date unreadable (${clean(r.registration_date) ?? 'empty'})`);
@@ -252,43 +283,29 @@ export function describeFilter(f) {
 }
 
 // --- Import --------------------------------------------------------------------------
-const identityText = (v) => String(v || '').trim().toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ').replace(/\s+/g, ' ').trim();
+const identityText = (v) => String(v || '').trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 
 function findDuplicateInvestor(conn, r, prov) {
-  // Strong identifiers always win.
-  if (r.phone) {
-    const x = conn.prepare('SELECT * FROM investor_contact WHERE phone = ? AND provenance_id = ?').get(r.phone, prov);
-    if (x) return { row: x, confidence: 100, reason: 'phone' };
+  if (r.source_investor_id) {
+    const rows = conn.prepare('SELECT * FROM investor_contact WHERE source_investor_id = ? AND provenance_id = ?').all(r.source_investor_id, prov);
+    if (rows.length === 1) return { row: rows[0], reason: 'source_investor_id' };
+    if (rows.length > 1) return null;
   }
-  if (r.email) {
-    const x = conn.prepare('SELECT * FROM investor_contact WHERE lower(email) = ? AND provenance_id = ?').get(r.email, prov);
-    if (x) return { row: x, confidence: 100, reason: 'email' };
+  // Match against every contact value, never just the first phone. A shared switchboard
+  // or a same-name/nationality/location match alone is not an investor identity.
+  const candidates = new Map();
+  for (const [kind, values, column] of [['PHONE', r.phones, 'phone'], ['EMAIL', r.emails, 'email']]) {
+    for (const value of values || []) {
+      const rows = conn.prepare(`SELECT ic.* FROM investor_contact ic WHERE ic.provenance_id = ? AND
+        (lower(ic.${column}) = ? OR EXISTS (SELECT 1 FROM investor_contact_point cp
+          WHERE cp.investor_id = ic.id AND cp.kind = ? AND cp.value = ?))`).all(prov, value, kind, value);
+      for (const x of rows) {
+        if (r.source_investor_id && x.source_investor_id && r.source_investor_id !== x.source_investor_id) continue;
+        if (identityText(r.full_name) === identityText(x.full_name)) candidates.set(x.id, x);
+      }
+    }
   }
-
-  // Fuzzy duplicate: same cleaned full name, no contradictory known contact details,
-  // plus at least one corroborating attribute. This catches the same person when a
-  // second file is missing phone/email without merging unrelated people on name alone.
-  const name = identityText(r.full_name);
-  if (!name) return null;
-  const candidates = conn.prepare('SELECT * FROM investor_contact WHERE lower(trim(full_name)) = lower(trim(?)) AND provenance_id = ?').all(r.full_name, prov);
-  let best = null;
-  for (const x of candidates) {
-    if (r.phone && x.phone && r.phone !== x.phone) continue;
-    if (r.email && x.email && r.email.toLowerCase() !== String(x.email).toLowerCase()) continue;
-    let score = 72;
-    const natMatch = r.nationality && x.nationality && identityText(r.nationality) === identityText(x.nationality);
-    if (natMatch) score += 12;
-    // Transaction context is checked against any existing transaction for this investor.
-    const txs = conn.prepare('SELECT city, area, project FROM investor_transaction WHERE investor_id = ? ORDER BY id DESC LIMIT 20').all(x.id);
-    const contextMatch = txs.some((t) =>
-      (r.city && t.city && identityText(r.city) === identityText(t.city)) ||
-      (r.area && t.area && identityText(r.area) === identityText(t.area)) ||
-      (r.project && t.project && identityText(r.project) === identityText(t.project))
-    );
-    if (contextMatch) score += 12;
-    if ((natMatch || contextMatch) && (!best || score > best.confidence)) best = { row: x, confidence: score, reason: 'fuzzy' };
-  }
-  return best && best.confidence >= 84 ? best : null;
+  return candidates.size === 1 ? { row: [...candidates.values()][0], reason: 'contact' } : null;
 }
 
 function provenanceId(conn) {
@@ -299,7 +316,7 @@ function provenanceId(conn) {
 }
 
 export function preview(rows) {
-  const headers = rows.length ? Object.keys(rows[0]) : [];
+  const headers = [...new Set(rows.flatMap((row) => Object.keys(row)))];
   const map = mapHeaders(headers);
   const parsed = rows.map((raw, i) => ({ row: i + 1, ...normalizeRow(raw, map.mapping) }));
   return {
@@ -335,10 +352,19 @@ export function importRows({ rows, actor, mode, fileName, filter = null, require
     const ambiguousNames = new Set();
     for (const { record: r, errors, skip } of pv.parsed) {
       if (errors.length || skip) continue;
-      const existingTxn = conn.prepare('SELECT id, investor_id FROM investor_transaction WHERE source_txn_id = ?').get(r.source_txn_id);
+      const lookupTxn = (id) => conn.prepare(`SELECT t.id, t.investor_id, t.client_role, ic.full_name, ic.source_investor_id
+        FROM investor_transaction t JOIN investor_contact ic ON ic.id=t.investor_id WHERE t.source_txn_id = ?`).get(id);
+      let existingTxn = lookupTxn(r.source_txn_id);
+      // A registry transaction may contain both buyer and seller (or multiple parties).
+      // Keep each participation instead of overwriting the first person's transaction.
+      if (existingTxn && (existingTxn.client_role !== r.client_role || identityText(existingTxn.full_name) !== identityText(r.full_name)
+        || (r.source_investor_id && existingTxn.source_investor_id && r.source_investor_id !== existingTxn.source_investor_id))) {
+        r.source_txn_id += '-P-' + crypto.createHash('sha256').update(JSON.stringify([r.client_role, identityText(r.full_name), r.source_investor_id])).digest('hex').slice(0, 20);
+        existingTxn = lookupTxn(r.source_txn_id);
+      }
       let investorId = existingTxn?.investor_id;
       if (!investorId) {
-        // Identity deduplication: exact phone/email, then high-confidence fuzzy match.
+        // Identity deduplication: source investor ID or corroborated contact match.
         const match = findDuplicateInvestor(conn, r, prov);
         if (match) { investorId = match.row.id; s.duplicates_merged++; }
         else {
@@ -352,6 +378,13 @@ export function importRows({ rows, actor, mode, fileName, filter = null, require
       // Fill gaps only; never touch rights, suppression or marketing permission.
       conn.prepare('UPDATE investor_contact SET email = COALESCE(email, ?), phone = COALESCE(phone, ?), nationality = COALESCE(nationality, ?), updated_at = ? WHERE id = ?')
         .run(r.email, r.phone, r.nationality, ts, investorId);
+      conn.prepare(`UPDATE investor_contact SET source_investor_id=COALESCE(source_investor_id, ?), date_of_birth=COALESCE(date_of_birth, ?),
+        age_recorded_on=CASE WHEN reported_age IS NULL THEN ? ELSE age_recorded_on END,
+        reported_age=COALESCE(reported_age, ?) WHERE id=?`)
+        .run(r.source_investor_id, r.date_of_birth, r.age_recorded_on, r.reported_age, investorId);
+      saveContactPoints(conn, investorId, r);
+      conn.prepare('UPDATE investor_contact SET entity_type=COALESCE(entity_type,?), is_bank=CASE WHEN ?=1 THEN 1 ELSE is_bank END WHERE id=?')
+        .run(r.entity_type, r.is_bank, investorId);
       const vals = [r.client_role, r.country, r.city, r.area, r.property_type, r.master_developer, r.project, r.size_m2, r.price_aed, r.registration_date];
       if (existingTxn) {
         conn.prepare(`UPDATE investor_transaction SET client_role=?, country=?, city=?, area=?, property_type=?, master_developer=?, project=?, size_m2=?, price_aed=?, registration_date=? WHERE id = ?`).run(...vals, existingTxn.id);
@@ -361,6 +394,10 @@ export function importRows({ rows, actor, mode, fileName, filter = null, require
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(investorId, r.source_txn_id, ...vals, prov);
         s.transactions_created++;
       }
+      conn.prepare(`UPDATE investor_transaction SET property_id=COALESCE(property_id,?), building_id=COALESCE(building_id,?),
+        building_name=COALESCE(building_name,?), unit_number=COALESCE(unit_number,?), ownership_share=COALESCE(ownership_share,?),
+        property_number=COALESCE(property_number,?), municipality_number=COALESCE(municipality_number,?) WHERE source_txn_id=?`)
+        .run(r.property_id, r.building_id, r.building_name, r.unit_number, r.ownership_share, r.property_number, r.municipality_number, r.source_txn_id);
     }
     for (const n of ambiguousNames) {
       conn.prepare("UPDATE investor_contact SET identity_confidence = 'AMBIGUOUS' WHERE lower(full_name) = ? AND provenance_id = ? AND phone IS NULL AND email IS NULL").run(n, prov);

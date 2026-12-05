@@ -12,6 +12,7 @@ export const EXPORT_FIELDS = {
   rights_status: 'ic.rights_status', marketing_permission: 'ic.marketing_permission', source_txn_id: 't.source_txn_id', client_role: 't.client_role',
   country: 't.country', city: 't.city', area: 't.area', property_type: 't.property_type', master_developer: 't.master_developer',
   project: 't.project', size_m2: 't.size_m2', price_aed: 't.price_aed', registration_date: 't.registration_date', provenance: 'p.source_name',
+  property_number: 't.property_number', municipality_number: 't.municipality_number',
 };
 
 // Owner-only XLSX export. Streams rows to disk with exceljs' streaming writer so large

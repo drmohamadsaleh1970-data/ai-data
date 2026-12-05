@@ -36,10 +36,14 @@ export function parseFilter(input = {}) {
     f[k] = n;
   }
   for (const k of ['has_email', 'has_phone']) if (input[k] === true || input[k] === 'true') f[k] = true;
+  if (input.property_number != null && input.property_number !== '') {
+    if (typeof input.property_number !== 'string' || input.property_number.trim().length > 120) throw new HttpError(400, 'INVALID_FILTER', 'property_number');
+    if (input.property_number.trim()) f.property_number = input.property_number.trim();
+  }
   return f;
 }
 
-function buildWhere(f) {
+export function buildWhere(f) {
   const where = [
     "ic.rights_status != 'DENIED'",
     // Historical + new data quality exclusion: rows with known price and size must be
@@ -53,14 +57,19 @@ function buildWhere(f) {
     params.push(...f[k]);
   }
   if (f.client_role) { where.push('t.client_role = ?'); params.push(f.client_role); }
+  if (f.property_number) {
+    const pattern = '%' + f.property_number.toLowerCase().replace(/[!%_]/g, (c) => '!' + c) + '%';
+    where.push("(lower(COALESCE(t.property_number,'')) LIKE ? ESCAPE '!' OR lower(COALESCE(t.municipality_number,'')) LIKE ? ESCAPE '!')");
+    params.push(pattern, pattern);
+  }
   if (f.price_min != null) { where.push('t.price_aed >= ?'); params.push(f.price_min); }
   if (f.price_max != null) { where.push('t.price_aed <= ?'); params.push(f.price_max); }
   if (f.size_min != null) { where.push('t.size_m2 >= ?'); params.push(f.size_min); }
   if (f.size_max != null) { where.push('t.size_m2 <= ?'); params.push(f.size_max); }
   if (f.year_from != null) { where.push("CAST(substr(t.registration_date,1,4) AS INTEGER) >= ?"); params.push(f.year_from); }
   if (f.year_to != null) { where.push("CAST(substr(t.registration_date,1,4) AS INTEGER) <= ?"); params.push(f.year_to); }
-  if (f.has_email) where.push('ic.email IS NOT NULL');
-  if (f.has_phone) where.push("ic.phone IS NOT NULL AND ic.phone NOT LIKE '%000000%'");
+  if (f.has_email) where.push("(ic.email IS NOT NULL OR EXISTS (SELECT 1 FROM investor_contact_point cp WHERE cp.investor_id=ic.id AND cp.kind='EMAIL'))");
+  if (f.has_phone) where.push("((ic.phone IS NOT NULL AND ic.phone NOT LIKE '%000000%') OR EXISTS (SELECT 1 FROM investor_contact_point cp WHERE cp.investor_id=ic.id AND cp.kind='PHONE'))");
   const having = f.min_transactions ? `AND total_transactions >= ${Math.floor(f.min_transactions)}` : '';
   return { sql: where.join(' AND '), params, having };
 }
@@ -74,7 +83,7 @@ function investorQuery(f) {
         SELECT ic.id, ic.full_name, ic.email, ic.phone, ic.nationality, ic.rights_status, ic.suppressed,
           ic.identity_confidence, ic.marketing_permission, ic.quality_score,
           t.registration_date AS last_date, t.client_role, t.country, t.city, t.area, t.property_type,
-          t.master_developer, t.project, t.size_m2, t.price_aed,
+          t.master_developer, t.project, t.size_m2, t.price_aed, t.property_number, t.municipality_number,
           COUNT(*) OVER (PARTITION BY ic.id) AS matching_transactions,
           ROW_NUMBER() OVER (PARTITION BY ic.id ORDER BY t.registration_date DESC, t.id DESC) AS row_rank,
           (SELECT COUNT(*) FROM investor_transaction x WHERE x.investor_id = ic.id) AS total_transactions
@@ -109,6 +118,7 @@ function presentRow(row, { acquired, holder, userId, ownerView, transferEnabled 
     nationality: restricted && !ownerView ? null : row.nationality,
     client_role: row.client_role, country: row.country, city: row.city, area: row.area,
     property_type: row.property_type, master_developer: row.master_developer, project: row.project,
+    property_number: row.property_number, municipality_number: row.municipality_number,
     size_m2: row.size_m2, price_aed: row.price_aed, last_registration_date: row.last_date,
     matching_transactions: row.matching_transactions, total_transactions: row.total_transactions,
     rights_status: row.rights_status, identity_confidence: row.identity_confidence,
